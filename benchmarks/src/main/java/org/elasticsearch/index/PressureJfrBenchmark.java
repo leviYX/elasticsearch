@@ -23,20 +23,22 @@ import org.openjdk.jmh.annotations.TearDown;
 import org.openjdk.jmh.annotations.OutputTimeUnit;
 import jdk.jfr.Recording;
 import java.util.concurrent.TimeUnit;
-import java.nio.file.Path;
+import jdk.jfr.EventType;
 import java.io.IOException;
 
-/** Compare single-threaded pressure accounting with a recording running in every fork. */
+/** Compare single-threaded pressure accounting in separate JVMs for each recording and implementation. */
 @State(Scope.Thread)
 @BenchmarkMode(Mode.AverageTime)
 @OutputTimeUnit(TimeUnit.NANOSECONDS)
 public class PressureJfrBenchmark {
     static { BenchmarkLogging.configure(); }
-    @Param({"baseline","disabled","enabled"})
+    @Param({"baseline_none","current_none","guard_none","baseline_off","current_off","guard_off","current_on","guard_on"})
     public String variant;
     private BaselinePressure original;
     private IndexingPressure patched;
+    private GuardedPressure guarded;
     private boolean baseline;
+    private boolean guard;
     private Recording recording;
     private static final String EVENT = "org.elasticsearch.IndexingPressureRejection";
 
@@ -46,40 +48,35 @@ public class PressureJfrBenchmark {
             .put(IndexingPressure.MAX_PRIMARY_BYTES.getKey(), "12KB").put(IndexingPressure.MAX_REPLICA_BYTES.getKey(), "15KB").build();
         original = new BaselinePressure(settings);
         patched = new IndexingPressure(settings);
-        baseline = variant.equals("baseline");
-        if (variant.equals("enabled")) {
-            try (var sample = new Recording()) {
-                sample.enable(EVENT);
-                sample.start();
-                try (var first = patched.markCoordinatingOperationStarted(1,1024,false);
-                     var second = patched.markReplicaOperationStarted(1,2048,false)) {
-                    try { patched.markCoordinatingOperationStarted(1,8192,false); } catch (EsRejectedExecutionException expected) {}
-                    try { patched.markPrimaryOperationStarted(1,10240,false); } catch (EsRejectedExecutionException expected) {}
-                    try { patched.markReplicaOperationStarted(1,14336,false); } catch (EsRejectedExecutionException expected) {}
-                }
-                sample.stop();
-                sample.dump(Path.of("/tmp/bench/pressure170743.jfr"));
-            }
+        guarded = new GuardedPressure(settings);
+        baseline = variant.startsWith("baseline");
+        guard = variant.startsWith("guard");
+        if (variant.endsWith("_none") == false) {
+            recording = new Recording();
+            recording.setMaxSize(33554432L);
+            if (variant.endsWith("_on")) recording.enable(EVENT);
+            recording.start();
         }
-        recording = new Recording();
-        recording.setMaxSize(33554432L);
-        if (variant.equals("enabled")) recording.enable(EVENT);
-        recording.start();
         if (reject() == null) throw new AssertionError();
+        if (baseline == false && EventType.getEventType(IndexingPressureRejectionEvent.class).isEnabled() != variant.endsWith("_on")) {
+            throw new AssertionError(variant);
+        }
     }
     @Benchmark
     public void accept() {
         if (baseline) original.markCoordinatingOperationStarted(1,1024,false).close();
+        else if (guard) guarded.markCoordinatingOperationStarted(1,1024,false).close();
         else patched.markCoordinatingOperationStarted(1,1024,false).close();
     }
     @Benchmark
     public EsRejectedExecutionException reject() {
         try {
             if (baseline) original.markCoordinatingOperationStarted(1,11264,false).close();
+            else if (guard) guarded.markCoordinatingOperationStarted(1,11264,false).close();
             else patched.markCoordinatingOperationStarted(1,11264,false).close();
             return null;
         } catch (EsRejectedExecutionException expected) { return expected; }
     }
     @TearDown
-    public void close() { recording.close(); }
+    public void close() { if (recording != null) recording.close(); }
 }
